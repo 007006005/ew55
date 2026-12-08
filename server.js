@@ -3,7 +3,8 @@ const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const TICK_RATE = 20;
-const ARENA_CONNECT_STAGGER_MS = 120;
+const SPAWN_INTERVAL_MS = 250;
+const SPAWN_BATCH_SIZE = 1;
 
 const botController = {
     started: false,
@@ -33,7 +34,7 @@ const botController = {
 };
 
 const bots = [];
-let spawnQueueTimer = null;
+let spawnTimer = null;
 
 function logServer(...args) {
     console.log('[ZTL-Server]', ...args);
@@ -155,10 +156,10 @@ function connectBotToArena(bot, endpoint) {
     }
 }
 
-function clearSpawnQueue() {
-    if (spawnQueueTimer !== null) {
-        clearInterval(spawnQueueTimer);
-        spawnQueueTimer = null;
+function clearSpawnTimer() {
+    if (spawnTimer !== null) {
+        clearInterval(spawnTimer);
+        spawnTimer = null;
     }
 }
 
@@ -178,14 +179,14 @@ function createBot(index, name) {
         mass: 50,
         connected: false,
         endpoint: '',
-        lastAction: 'idle',
+        lastAction: 'spawning',
         lastPacketBytes: 0,
         arenaWs: null
     };
 }
 
 function syncBots(forceReconnect = false) {
-    clearSpawnQueue();
+    clearSpawnTimer();
 
     if (!botController.started) {
         while (bots.length > 0) {
@@ -196,40 +197,56 @@ function syncBots(forceReconnect = false) {
     }
 
     const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 25));
+
+    // Se la quantita desiderata e inferiore a quella attuale, riduci subito
     while (bots.length > desired) {
         const removed = bots.pop();
         closeArenaSocket(removed);
-    }
-    while (bots.length < desired) {
-        bots.push(createBot(bots.length, botController.name));
-    }
-
-    for (const b of bots) {
-        b.name = botController.name || 'ZeroTheLegend';
     }
 
     const endpoint = normalizeArenaEndpoint(botController);
     if (!endpoint) {
         logServer('Avvio bot senza SIP/arenaUrl: impossibile aprire socket verso l\'arena.');
         botController.lastArenaError = 'Missing SIP / arenaUrl';
-        return;
     }
 
-    let cursor = 0;
-    spawnQueueTimer = setInterval(() => {
-        if (!botController.started) {
-            clearSpawnQueue();
-            return;
+    // Aggiorna nome e, se richiesto, riconnette i bot gia esistenti
+    for (const b of bots) {
+        b.name = botController.name || 'ZeroTheLegend';
+        if (endpoint && (forceReconnect || !b.arenaWs || b.endpoint !== endpoint)) {
+            connectBotToArena(b, endpoint);
         }
-        while (cursor < bots.length) {
-            const bot = bots[cursor++];
-            if (forceReconnect || !bot.arenaWs || bot.endpoint !== endpoint) {
-                connectBotToArena(bot, endpoint);
+    }
+
+    // Se mancano ancora bot, li fa nascere progressivamente a blocchi
+    if (bots.length < desired) {
+        spawnTimer = setInterval(() => {
+            if (!botController.started) {
+                clearSpawnTimer();
                 return;
             }
-        }
-        clearSpawnQueue();
-    }, ARENA_CONNECT_STAGGER_MS);
+
+            const target = Math.max(1, Math.min(200, Number(botController.targetAmount) || 25));
+            if (bots.length >= target) {
+                clearSpawnTimer();
+                broadcastState();
+                return;
+            }
+
+            const toAdd = Math.min(SPAWN_BATCH_SIZE, target - bots.length);
+            const currentEndpoint = normalizeArenaEndpoint(botController);
+
+            for (let i = 0; i < toAdd; i++) {
+                const newBot = createBot(bots.length, botController.name);
+                bots.push(newBot);
+                if (currentEndpoint) {
+                    connectBotToArena(newBot, currentEndpoint);
+                }
+            }
+
+            broadcastState();
+        }, SPAWN_INTERVAL_MS);
+    }
 }
 
 function getPublicState() {
@@ -286,6 +303,15 @@ function applyStartConfig(cmd, forceReconnect = false) {
     }
     if (Number.isFinite(Number(cmd.x)) && Number.isFinite(Number(cmd.y))) {
         setFollowCoords(Number(cmd.x), Number(cmd.y));
+    }
+
+    // Se e un nuovo start (non respawn forzato), svuota eventuali bot residui e parte da 0
+    if (!forceReconnect) {
+        clearSpawnTimer();
+        while (bots.length > 0) {
+            const b = bots.pop();
+            closeArenaSocket(b);
+        }
     }
 
     botController.started = true;

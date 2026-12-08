@@ -7,6 +7,7 @@ const TICK_RATE = 20;
 const SPAWN_INTERVAL_MS = 250;
 const SPAWN_BATCH_SIZE = 1;
 const DNS_PAUSE_MS = 15000;
+const ARENA_HANDSHAKE_TIMEOUT_MS = 8000;
 
 const botController = {
     started: false,
@@ -101,24 +102,56 @@ function isHostDnsPaused(host) {
     return dnsPausedHost === host && Date.now() < dnsPausedUntil;
 }
 
-function closeArenaSocket(bot) {
-    if (!bot || !bot.arenaWs) return;
+function closeArenaSocket(bot, normalClose = false) {
+    if (!bot) return;
+    if (bot.openTimer) {
+        clearTimeout(bot.openTimer);
+        bot.openTimer = null;
+    }
+    if (!bot.arenaWs) {
+        bot.connected = false;
+        return;
+    }
+
     const sock = bot.arenaWs;
     bot.arenaWs = null;
     bot.connected = false;
+
     try {
-        sock.onopen = null;
-        sock.onmessage = null;
-        sock.onclose = null;
-        sock.onerror = null;
-        if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        sock.removeAllListeners();
+        if (sock.readyState === WebSocket.OPEN) {
+            if (normalClose) {
+                sock.close(1000, 'stop');
+            } else {
+                sock.terminate();
+            }
+        } else if (sock.readyState === WebSocket.CONNECTING) {
             sock.terminate();
         }
     } catch {}
 }
 
+function onArenaSocketOpened(bot, arenaSocket, endpoint) {
+    if (bot.arenaWs !== arenaSocket || !botController.started) {
+        closeArenaSocket(bot, true);
+        return;
+    }
+
+    if (bot.openTimer) {
+        clearTimeout(bot.openTimer);
+        bot.openTimer = null;
+    }
+
+    bot.connected = true;
+    bot.lastAction = 'arena_open';
+    botController.lastArenaError = '';
+    botController.arenaDnsStatus = 'ok';
+    logServer(`Arena socket aperto per ${bot.id} -> ${endpoint}`);
+    broadcastState();
+}
+
 function connectBotToArena(bot, endpoint, host) {
-    closeArenaSocket(bot);
+    closeArenaSocket(bot, false);
     bot.endpoint = endpoint;
     bot.connected = false;
 
@@ -141,6 +174,7 @@ function connectBotToArena(bot, endpoint, host) {
 
     try {
         const arenaSocket = new WebSocket(endpoint, {
+            handshakeTimeout: ARENA_HANDSHAKE_TIMEOUT_MS,
             headers: {
                 'Origin': 'https://agar.io',
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -149,17 +183,17 @@ function connectBotToArena(bot, endpoint, host) {
 
         bot.arenaWs = arenaSocket;
 
-        arenaSocket.on('open', () => {
-            if (bot.arenaWs !== arenaSocket || !botController.started) {
-                closeArenaSocket(bot);
-                return;
+        bot.openTimer = setTimeout(() => {
+            if (bot.arenaWs === arenaSocket && arenaSocket.readyState === WebSocket.CONNECTING) {
+                bot.lastAction = 'connect_timeout';
+                botController.lastArenaError = `Timeout connessione arena (${host})`;
+                closeArenaSocket(bot, false);
+                broadcastState();
             }
-            bot.connected = true;
-            bot.lastAction = 'arena_open';
-            botController.lastArenaError = '';
-            botController.arenaDnsStatus = 'ok';
-            logServer(`Arena socket aperto per ${bot.id} -> ${endpoint}`);
-            broadcastState();
+        }, ARENA_HANDSHAKE_TIMEOUT_MS);
+
+        arenaSocket.on('open', () => {
+            onArenaSocketOpened(bot, arenaSocket, endpoint);
         });
 
         arenaSocket.on('message', (data) => {
@@ -187,15 +221,20 @@ function connectBotToArena(bot, endpoint, host) {
 
         arenaSocket.on('close', (code, reason) => {
             if (bot.arenaWs !== arenaSocket) return;
+            if (bot.openTimer) {
+                clearTimeout(bot.openTimer);
+                bot.openTimer = null;
+            }
             const reasonText = Buffer.isBuffer(reason) ? reason.toString('utf8') : String(reason || '');
             bot.connected = false;
             bot.arenaWs = null;
             bot.lastAction = `closed_${code}`;
-            if (!botController.lastArenaError && botController.started) {
+
+            if (botController.started) {
                 botController.lastArenaError = `Closed ${code}${reasonText ? `: ${reasonText}` : ''}`;
-            }
-            if (botController.started && botController.arenaDnsStatus !== 'not_found') {
-                logServer(`Arena socket chiuso per ${bot.id} (code=${code}, reason=${reasonText || 'n/a'})`);
+                if (botController.arenaDnsStatus !== 'not_found') {
+                    logServer(`Arena socket chiuso per ${bot.id} (code=${code}, reason=${reasonText || 'n/a'})`);
+                }
             }
             broadcastState();
         });
@@ -248,7 +287,7 @@ function runArenaDnsPreflight(host, endpoint, onDone) {
 
             for (const b of bots) {
                 if (!b.connected) {
-                    closeArenaSocket(b);
+                    closeArenaSocket(b, false);
                     b.lastAction = 'enotfound';
                 }
             }
@@ -297,7 +336,8 @@ function createBot(index, name) {
         endpoint: '',
         lastAction: 'spawning',
         lastPacketBytes: 0,
-        arenaWs: null
+        arenaWs: null,
+        openTimer: null
     };
 }
 
@@ -307,7 +347,7 @@ function syncBots(forceReconnect = false) {
     if (!botController.started) {
         while (bots.length > 0) {
             const b = bots.pop();
-            closeArenaSocket(b);
+            closeArenaSocket(b, true);
         }
         return;
     }
@@ -316,7 +356,7 @@ function syncBots(forceReconnect = false) {
 
     while (bots.length > desired) {
         const removed = bots.pop();
-        closeArenaSocket(removed);
+        closeArenaSocket(removed, true);
     }
 
     const endpoint = normalizeArenaEndpoint(botController);
@@ -435,7 +475,7 @@ function applyStartConfig(cmd, forceReconnect = false) {
         clearSpawnTimer();
         while (bots.length > 0) {
             const b = bots.pop();
-            closeArenaSocket(b);
+            closeArenaSocket(b, true);
         }
     }
 

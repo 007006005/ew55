@@ -10,7 +10,7 @@ const server = http.createServer((req, res) => {
         'Content-Type': 'text/plain; charset=utf-8',
         'Access-Control-Allow-Origin': '*'
     });
-    res.end('Agar Legend Server (Protocollo 23 + Bot Controller + vShield) attivo e pronto.');
+    res.end('Agar Clone Server (Protocollo 23 + Render Bot Spawner) attivo.');
 });
 
 const wss = new WebSocket.Server({ server });
@@ -29,7 +29,7 @@ const bots = [];
 const botController = {
     started: false,
     name: 'ZeroLegend',
-    targetAmount: 10,
+    targetAmount: 20,
     serverUrl: '',
     ai: false,
     vshield: false,
@@ -136,6 +136,10 @@ function initWorld() {
     if (currentMode === 2) {
         for (let i = 0; i < 8; i++) spawnMotherCell();
     }
+
+    if (botController.started) {
+        syncBotsCount();
+    }
 }
 
 function createBot(customName) {
@@ -167,7 +171,7 @@ function syncBotsCount() {
         clearControlledBots();
         return;
     }
-    const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 10));
+    const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 20));
     while (bots.length > desired) {
         const removed = bots.pop();
         if (removed) {
@@ -181,6 +185,7 @@ function syncBotsCount() {
     for (const b of bots) {
         b.name = botController.name || 'ZeroLegend';
         for (const c of b.cells) c.name = b.name;
+        if (b.cells.length === 0) spawnEntity(b);
     }
 }
 
@@ -346,10 +351,10 @@ function handleBotCommand(ws, view, op) {
         }
         idx++;
 
-        const amount = idx + 1 < view.byteLength ? view.getUint16(idx, true) : 10;
+        const amount = idx + 1 < view.byteLength ? view.getUint16(idx, true) : 20;
         botController.serverUrl = new TextDecoder('utf-8').decode(new Uint8Array(bytes));
         botController.name = new TextDecoder('utf-8').decode(new Uint8Array(nameBytes)) || 'ZeroLegend';
-        botController.targetAmount = Math.max(1, Math.min(200, amount || 10));
+        botController.targetAmount = Math.max(1, Math.min(200, amount || 20));
         botController.started = true;
         syncBotsCount();
         broadcastBotState();
@@ -416,7 +421,6 @@ function updateBotTarget(bot, botIndex, totalBots, playerCell, allCells) {
     const main = bot.cells[0];
     if (!main) return;
 
-    // vShield attivo: si frappone tra il giocatore e la minaccia più vicina (o orbita attorno al giocatore)
     if (botController.vshield && playerCell) {
         let closestThreat = null;
         let minThreatDist = 1400;
@@ -444,21 +448,20 @@ function updateBotTarget(bot, botIndex, totalBots, playerCell, allCells) {
 
         if (closestThreat) {
             const angle = Math.atan2(closestThreat.y - playerCell.y, closestThreat.x - playerCell.x);
-            const spread = ((botIndex - (totalBots - 1) / 2) * 0.22);
+            const spread = (botIndex - (totalBots - 1) / 2) * 0.22;
             const shieldDist = Math.max(120, Math.min(340, playerCell.radius + main.radius + 95));
             bot.mouseX = playerCell.x + Math.cos(angle + spread) * shieldDist;
             bot.mouseY = playerCell.y + Math.sin(angle + spread) * shieldDist;
             return;
         }
 
-        const orbitAngle = (Date.now() * 0.0018) + (botIndex * ((Math.PI * 2) / Math.max(1, totalBots)));
+        const orbitAngle = Date.now() * 0.0018 + botIndex * ((Math.PI * 2) / Math.max(1, totalBots));
         const orbitRadius = playerCell.radius + main.radius + 110;
         bot.mouseX = playerCell.x + Math.cos(orbitAngle) * orbitRadius;
         bot.mouseY = playerCell.y + Math.sin(orbitAngle) * orbitRadius;
         return;
     }
 
-    // Pellet / AI mode: cerca cibo vicino
     if (botController.ai) {
         let target = foods[0];
         let minDist = Infinity;
@@ -478,7 +481,6 @@ function updateBotTarget(bot, botIndex, totalBots, playerCell, allCells) {
         return;
     }
 
-    // Follow mode: segue il cursore / posizione del giocatore
     bot.mouseX = botController.mouseX;
     bot.mouseY = botController.mouseY;
 }
@@ -574,6 +576,10 @@ wss.on('connection', (ws) => {
         } else if (op === 16 && view.byteLength >= 9) {
             client.mouseX = view.getInt32(1, true);
             client.mouseY = view.getInt32(5, true);
+            if (!botController.started || (!botController.ai && !botController.vshield)) {
+                botController.mouseX = client.mouseX;
+                botController.mouseY = client.mouseY;
+            }
         } else if (op === 17) {
             splitEntity(client);
         } else if (op === 21) {
@@ -592,7 +598,6 @@ wss.on('connection', (ws) => {
 });
 
 initWorld();
-for (let i = 0; i < 8; i++) createBot();
 
 setInterval(() => {
     if (botController.started) syncBotsCount();
@@ -905,5 +910,5 @@ setInterval(() => {
 }, 1000 / TICK_RATE);
 
 server.listen(PORT, () => {
-    console.log(`Server Agar Legend (P23 + Bot Controller + vShield) attivo su porta ${PORT}`);
+    console.log(`Server Agar Clone (Protocollo 23 + Render Bot Spawner) attivo su porta ${PORT}`);
 });

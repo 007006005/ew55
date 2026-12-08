@@ -2,44 +2,173 @@ const http = require('http');
 const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 8080;
-const MAP_SIZE = 6000;
 const TICK_RATE = 20;
+const ARENA_CONNECT_STAGGER_MS = 120;
 
 const botController = {
     started: false,
     name: 'ZeroTheLegend',
     targetAmount: 25,
     targetSite: 'agar.io',
+    sip: '',
+    arenaUrl: '',
+    region: '',
+    gameMode: '',
+    client: 'auto',
+    sendIntervalMs: 80,
+    pulseBurstCount: 2,
+    arenaBounds: {
+        minX: -7071,
+        maxX: 7071,
+        minY: -7071,
+        maxY: 7071
+    },
     ai: false,
     vshield: false,
-    mouseX: MAP_SIZE / 2,
-    mouseY: MAP_SIZE / 2,
+    scatter: false,
+    mouseX: 0,
+    mouseY: 0,
     hasCustomMouse: false,
-    playerAlive: false,
-    playerName: ''
+    lastArenaError: ''
 };
 
 const bots = [];
+let spawnQueueTimer = null;
 
-function clampCoord(val, fallback = MAP_SIZE / 2) {
+function logServer(...args) {
+    console.log('[ZTL-Server]', ...args);
+}
+
+function clampCoord(val, minVal, maxVal, fallback = 0) {
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
-    return Math.max(0, Math.min(MAP_SIZE, Math.round(n)));
+    return Math.max(minVal, Math.min(maxVal, Math.round(n)));
+}
+
+function clampArenaX(val, fallback = 0) {
+    return clampCoord(val, botController.arenaBounds.minX, botController.arenaBounds.maxX, fallback);
+}
+
+function clampArenaY(val, fallback = 0) {
+    return clampCoord(val, botController.arenaBounds.minY, botController.arenaBounds.maxY, fallback);
 }
 
 function setFollowCoords(x, y) {
-    botController.mouseX = clampCoord(x, botController.mouseX);
-    botController.mouseY = clampCoord(y, botController.mouseY);
+    botController.mouseX = clampArenaX(x, botController.mouseX);
+    botController.mouseY = clampArenaY(y, botController.mouseY);
     botController.hasCustomMouse = true;
+}
+
+function normalizeArenaEndpoint(cmd = {}) {
+    const rawUrl = typeof cmd.arenaUrl === 'string' ? cmd.arenaUrl.trim() : '';
+    const rawSip = typeof cmd.sip === 'string' ? cmd.sip.trim() : '';
+
+    if (rawUrl && /^wss?:\/\//i.test(rawUrl)) {
+        return rawUrl;
+    }
+    if (rawSip) {
+        const cleanSip = rawSip.replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
+        return `wss://${cleanSip}`;
+    }
+    return '';
+}
+
+function closeArenaSocket(bot) {
+    if (!bot || !bot.arenaWs) return;
+    const sock = bot.arenaWs;
+    bot.arenaWs = null;
+    bot.connected = false;
+    try {
+        sock.onopen = null;
+        sock.onmessage = null;
+        sock.onclose = null;
+        sock.onerror = null;
+        if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+            sock.terminate();
+        }
+    } catch {}
+}
+
+function connectBotToArena(bot, endpoint) {
+    closeArenaSocket(bot);
+    bot.endpoint = endpoint;
+    bot.connected = false;
+    bot.lastAction = 'connecting';
+
+    if (!endpoint) {
+        bot.lastAction = 'no_sip';
+        return;
+    }
+
+    try {
+        const arenaSocket = new WebSocket(endpoint, {
+            headers: {
+                'Origin': 'https://agar.io',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }
+        });
+
+        bot.arenaWs = arenaSocket;
+
+        arenaSocket.on('open', () => {
+            if (bot.arenaWs !== arenaSocket || !botController.started) {
+                closeArenaSocket(bot);
+                return;
+            }
+            bot.connected = true;
+            bot.lastAction = 'arena_open';
+            botController.lastArenaError = '';
+            logServer(`Arena socket aperto per ${bot.id} -> ${endpoint}`);
+            broadcastState();
+        });
+
+        arenaSocket.on('message', (data) => {
+            if (bot.arenaWs !== arenaSocket) return;
+            bot.lastPacketBytes = Buffer.isBuffer(data) ? data.length : String(data).length;
+        });
+
+        arenaSocket.on('error', (err) => {
+            if (bot.arenaWs !== arenaSocket) return;
+            bot.connected = false;
+            bot.lastAction = 'arena_error';
+            botController.lastArenaError = err && err.message ? err.message : 'Arena WS error';
+            logServer(`Errore arena su ${bot.id} (${endpoint}):`, botController.lastArenaError);
+            broadcastState();
+        });
+
+        arenaSocket.on('close', (code, reason) => {
+            if (bot.arenaWs !== arenaSocket) return;
+            const reasonText = Buffer.isBuffer(reason) ? reason.toString('utf8') : String(reason || '');
+            bot.connected = false;
+            bot.arenaWs = null;
+            bot.lastAction = `closed_${code}`;
+            if (botController.started) {
+                logServer(`Arena socket chiuso per ${bot.id} (code=${code}, reason=${reasonText || 'n/a'})`);
+            }
+            broadcastState();
+        });
+    } catch (err) {
+        bot.connected = false;
+        bot.lastAction = 'arena_exception';
+        botController.lastArenaError = err && err.message ? err.message : 'Exception';
+        logServer(`Eccezione connessione arena su ${bot.id}:`, botController.lastArenaError);
+    }
+}
+
+function clearSpawnQueue() {
+    if (spawnQueueTimer !== null) {
+        clearInterval(spawnQueueTimer);
+        spawnQueueTimer = null;
+    }
 }
 
 function createBot(index, name) {
     const baseX = botController.hasCustomMouse
-        ? clampCoord(botController.mouseX + (Math.random() - 0.5) * 260)
-        : Math.random() * MAP_SIZE;
+        ? clampArenaX(botController.mouseX + (Math.random() - 0.5) * 260)
+        : clampArenaX((Math.random() - 0.5) * (botController.arenaBounds.maxX - botController.arenaBounds.minX));
     const baseY = botController.hasCustomMouse
-        ? clampCoord(botController.mouseY + (Math.random() - 0.5) * 260)
-        : Math.random() * MAP_SIZE;
+        ? clampArenaY(botController.mouseY + (Math.random() - 0.5) * 260)
+        : clampArenaY((Math.random() - 0.5) * (botController.arenaBounds.maxY - botController.arenaBounds.minY));
 
     return {
         id: `bot_${index}_${Math.random().toString(36).slice(2, 6)}`,
@@ -47,43 +176,130 @@ function createBot(index, name) {
         x: baseX,
         y: baseY,
         mass: 50,
-        lastAction: ''
+        connected: false,
+        endpoint: '',
+        lastAction: 'idle',
+        lastPacketBytes: 0,
+        arenaWs: null
     };
 }
 
-function syncBots() {
+function syncBots(forceReconnect = false) {
+    clearSpawnQueue();
+
     if (!botController.started) {
-        bots.length = 0;
+        while (bots.length > 0) {
+            const b = bots.pop();
+            closeArenaSocket(b);
+        }
         return;
     }
+
     const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 25));
-    while (bots.length > desired) bots.pop();
+    while (bots.length > desired) {
+        const removed = bots.pop();
+        closeArenaSocket(removed);
+    }
     while (bots.length < desired) {
         bots.push(createBot(bots.length, botController.name));
     }
+
     for (const b of bots) {
         b.name = botController.name || 'ZeroTheLegend';
     }
+
+    const endpoint = normalizeArenaEndpoint(botController);
+    if (!endpoint) {
+        logServer('Avvio bot senza SIP/arenaUrl: impossibile aprire socket verso l\'arena.');
+        botController.lastArenaError = 'Missing SIP / arenaUrl';
+        return;
+    }
+
+    let cursor = 0;
+    spawnQueueTimer = setInterval(() => {
+        if (!botController.started) {
+            clearSpawnQueue();
+            return;
+        }
+        while (cursor < bots.length) {
+            const bot = bots[cursor++];
+            if (forceReconnect || !bot.arenaWs || bot.endpoint !== endpoint) {
+                connectBotToArena(bot, endpoint);
+                return;
+            }
+        }
+        clearSpawnQueue();
+    }, ARENA_CONNECT_STAGGER_MS);
 }
 
 function getPublicState() {
+    const connectedArenaCount = bots.filter((b) => b.connected).length;
     return {
         started: botController.started,
         activeBots: bots.length,
+        connectedArenaBots: connectedArenaCount,
         targetAmount: botController.targetAmount,
         botName: botController.name,
         targetSite: botController.targetSite,
+        sip: botController.sip,
+        arenaUrl: botController.arenaUrl,
+        region: botController.region,
+        gameMode: botController.gameMode,
+        client: botController.client,
+        lastArenaError: botController.lastArenaError,
         ai: botController.ai,
         vshield: botController.vshield,
+        scatter: botController.scatter,
         mouse: { x: botController.mouseX, y: botController.mouseY },
         bots: bots.map((b) => ({
             id: b.id,
             name: b.name,
             x: Math.round(b.x),
             y: Math.round(b.y),
-            mass: Math.round(b.mass)
+            mass: Math.round(b.mass),
+            connected: b.connected,
+            lastAction: b.lastAction
         }))
     };
+}
+
+function applyStartConfig(cmd, forceReconnect = false) {
+    if (typeof cmd.name === 'string' && cmd.name.trim()) botController.name = cmd.name.trim();
+    if (cmd.amount !== undefined) botController.targetAmount = Math.max(1, Math.min(200, parseInt(cmd.amount, 10) || 25));
+    if (typeof cmd.site === 'string' && cmd.site.trim()) botController.targetSite = cmd.site.trim();
+    if (typeof cmd.sip === 'string') botController.sip = cmd.sip.trim();
+    if (typeof cmd.arenaUrl === 'string') botController.arenaUrl = cmd.arenaUrl.trim();
+    if (typeof cmd.region === 'string') botController.region = cmd.region.trim();
+    if (typeof cmd.gameMode === 'string') botController.gameMode = cmd.gameMode.trim();
+    if (typeof cmd.client === 'string' && cmd.client.trim()) botController.client = cmd.client.trim();
+    if (Number.isFinite(Number(cmd.sendIntervalMs))) {
+        botController.sendIntervalMs = Math.max(20, Math.min(1000, Math.round(Number(cmd.sendIntervalMs))));
+    }
+    if (Number.isFinite(Number(cmd.pulseBurstCount))) {
+        botController.pulseBurstCount = Math.max(1, Math.min(8, Math.round(Number(cmd.pulseBurstCount))));
+    }
+    if (cmd.arenaBounds && typeof cmd.arenaBounds === 'object') {
+        if (Number.isFinite(Number(cmd.arenaBounds.minX))) botController.arenaBounds.minX = Number(cmd.arenaBounds.minX);
+        if (Number.isFinite(Number(cmd.arenaBounds.maxX))) botController.arenaBounds.maxX = Number(cmd.arenaBounds.maxX);
+        if (Number.isFinite(Number(cmd.arenaBounds.minY))) botController.arenaBounds.minY = Number(cmd.arenaBounds.minY);
+        if (Number.isFinite(Number(cmd.arenaBounds.maxY))) botController.arenaBounds.maxY = Number(cmd.arenaBounds.maxY);
+    }
+    if (Number.isFinite(Number(cmd.x)) && Number.isFinite(Number(cmd.y))) {
+        setFollowCoords(Number(cmd.x), Number(cmd.y));
+    }
+
+    botController.started = true;
+    botController.lastArenaError = '';
+    logServer('Comando start/respawn:', {
+        name: botController.name,
+        amount: botController.targetAmount,
+        sip: botController.sip || '(nessun sip)',
+        region: botController.region || '(nessuna)',
+        gameMode: botController.gameMode || '(nessuna)',
+        client: botController.client
+    });
+    syncBots(forceReconnect);
+    broadcastState();
 }
 
 function sendJson(res, status, payload) {
@@ -140,13 +356,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && path === '/bots/start') {
         const data = await readJson(req);
-        if (typeof data.name === 'string' && data.name.trim()) botController.name = data.name.trim();
-        if (data.amount !== undefined) botController.targetAmount = Math.max(1, Math.min(200, parseInt(data.amount, 10) || 25));
-        if (typeof data.site === 'string' && data.site.trim()) botController.targetSite = data.site.trim();
-        if (Number.isFinite(data.x) && Number.isFinite(data.y)) setFollowCoords(data.x, data.y);
-        botController.started = true;
-        syncBots();
-        broadcastState();
+        applyStartConfig(data, false);
         sendJson(res, 200, { ok: true, ...getPublicState() });
         return;
     }
@@ -155,7 +365,8 @@ const server = http.createServer(async (req, res) => {
         botController.started = false;
         botController.ai = false;
         botController.vshield = false;
-        syncBots();
+        botController.scatter = false;
+        syncBots(false);
         broadcastState();
         sendJson(res, 200, { ok: true, ...getPublicState() });
         return;
@@ -165,6 +376,7 @@ const server = http.createServer(async (req, res) => {
         const data = await readJson(req);
         if (typeof data.ai === 'boolean') botController.ai = data.ai;
         if (typeof data.vshield === 'boolean') botController.vshield = data.vshield;
+        if (typeof data.scatter === 'boolean') botController.scatter = data.scatter;
         broadcastState();
         sendJson(res, 200, { ok: true, ...getPublicState() });
         return;
@@ -172,7 +384,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && path === '/bots/mouse') {
         const data = await readJson(req);
-        if (Number.isFinite(data.x) && Number.isFinite(data.y)) setFollowCoords(data.x, data.y);
+        if (Number.isFinite(Number(data.x)) && Number.isFinite(Number(data.y))) {
+            setFollowCoords(Number(data.x), Number(data.y));
+        }
         sendJson(res, 200, { ok: true, ...getPublicState() });
         return;
     }
@@ -185,26 +399,48 @@ const wss = new WebSocket.Server({ server });
 function applyCommand(cmd) {
     if (!cmd || typeof cmd !== 'object') return;
     if (cmd.action === 'start') {
-        if (typeof cmd.name === 'string' && cmd.name.trim()) botController.name = cmd.name.trim();
-        if (cmd.amount !== undefined) botController.targetAmount = Math.max(1, Math.min(200, parseInt(cmd.amount, 10) || 25));
-        if (typeof cmd.site === 'string' && cmd.site.trim()) botController.targetSite = cmd.site.trim();
-        if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) setFollowCoords(cmd.x, cmd.y);
-        botController.started = true;
-        syncBots();
-        broadcastState();
+        applyStartConfig(cmd, false);
+    } else if (cmd.action === 'respawn') {
+        applyStartConfig(cmd, true);
     } else if (cmd.action === 'stop') {
         botController.started = false;
         botController.ai = false;
         botController.vshield = false;
-        syncBots();
+        botController.scatter = false;
+        logServer('Comando stop ricevuto');
+        syncBots(false);
         broadcastState();
     } else if (cmd.action === 'mode') {
         if (typeof cmd.ai === 'boolean') botController.ai = cmd.ai;
         if (typeof cmd.vshield === 'boolean') botController.vshield = cmd.vshield;
+        if (typeof cmd.scatter === 'boolean') botController.scatter = cmd.scatter;
+        broadcastState();
+    } else if (cmd.action === 'saveConfig' && cmd.config && typeof cmd.config === 'object') {
+        if (typeof cmd.config.botsName === 'string' && cmd.config.botsName.trim()) {
+            botController.name = cmd.config.botsName.trim();
+        }
+        if (cmd.config.botsAmount !== undefined) {
+            botController.targetAmount = Math.max(1, Math.min(200, parseInt(cmd.config.botsAmount, 10) || 25));
+        }
+        if (Number.isFinite(Number(cmd.config.sendIntervalMs))) {
+            botController.sendIntervalMs = Math.max(20, Math.min(1000, Math.round(Number(cmd.config.sendIntervalMs))));
+        }
+        if (Number.isFinite(Number(cmd.config.pulseBurstCount))) {
+            botController.pulseBurstCount = Math.max(1, Math.min(8, Math.round(Number(cmd.config.pulseBurstCount))));
+        }
+        if (cmd.arenaBounds && typeof cmd.arenaBounds === 'object') {
+            if (Number.isFinite(Number(cmd.arenaBounds.minX))) botController.arenaBounds.minX = Number(cmd.arenaBounds.minX);
+            if (Number.isFinite(Number(cmd.arenaBounds.maxX))) botController.arenaBounds.maxX = Number(cmd.arenaBounds.maxX);
+            if (Number.isFinite(Number(cmd.arenaBounds.minY))) botController.arenaBounds.minY = Number(cmd.arenaBounds.minY);
+            if (Number.isFinite(Number(cmd.arenaBounds.maxY))) botController.arenaBounds.maxY = Number(cmd.arenaBounds.maxY);
+        }
+        if (botController.started) {
+            syncBots(false);
+        }
         broadcastState();
     } else if (cmd.action === 'mouse') {
-        if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) {
-            setFollowCoords(cmd.x, cmd.y);
+        if (Number.isFinite(Number(cmd.x)) && Number.isFinite(Number(cmd.y))) {
+            setFollowCoords(Number(cmd.x), Number(cmd.y));
         }
     } else if (cmd.action === 'split') {
         for (const b of bots) {
@@ -212,10 +448,10 @@ function applyCommand(cmd) {
             b.lastAction = 'split';
         }
         broadcastState();
-    } else if (cmd.action === 'feed') {
+    } else if (cmd.action === 'feed' || cmd.action === 'pulse') {
         for (const b of bots) {
             b.mass = Math.min(500, Math.round(b.mass + 10));
-            b.lastAction = 'feed';
+            b.lastAction = cmd.action;
         }
         broadcastState();
     }
@@ -231,6 +467,7 @@ function broadcastState() {
 }
 
 wss.on('connection', (ws) => {
+    logServer('Client overlay connesso a Render WS');
     try {
         ws.send(JSON.stringify({ type: 'state', data: getPublicState() }));
     } catch {}
@@ -246,6 +483,11 @@ wss.on('connection', (ws) => {
 setInterval(() => {
     if (!botController.started || bots.length === 0) return;
 
+    const spanX = Math.max(1, botController.arenaBounds.maxX - botController.arenaBounds.minX);
+    const spanY = Math.max(1, botController.arenaBounds.maxY - botController.arenaBounds.minY);
+    const centerX = (botController.arenaBounds.minX + botController.arenaBounds.maxX) / 2;
+    const centerY = (botController.arenaBounds.minY + botController.arenaBounds.maxY) / 2;
+
     for (let i = 0; i < bots.length; i++) {
         const bot = bots[i];
         const spreadAngle = (i - (bots.length - 1) / 2) * 0.16;
@@ -254,26 +496,31 @@ setInterval(() => {
         let targetX = botController.mouseX + Math.cos(spreadAngle) * spreadDist;
         let targetY = botController.mouseY + Math.sin(spreadAngle) * spreadDist;
 
-        if (botController.vshield) {
+        if (botController.scatter) {
+            const angle = i * 2.39996 + Date.now() * 0.0002;
+            const radius = Math.min(spanX, spanY) * 0.35;
+            targetX = centerX + Math.cos(angle) * radius;
+            targetY = centerY + Math.sin(angle) * radius;
+        } else if (botController.vshield) {
             const angle = Date.now() * 0.002 + (i * Math.PI * 2) / Math.max(1, bots.length);
             targetX = botController.mouseX + Math.cos(angle) * 165;
             targetY = botController.mouseY + Math.sin(angle) * 165;
         } else if (botController.ai) {
             const angle = Date.now() * 0.001 + i * 0.7;
-            targetX = ((Math.cos(angle) + 1) * 0.5) * MAP_SIZE;
-            targetY = ((Math.sin(angle * 0.8) + 1) * 0.5) * MAP_SIZE;
+            targetX = centerX + Math.cos(angle) * (spanX * 0.25);
+            targetY = centerY + Math.sin(angle * 0.8) * (spanY * 0.25);
         }
 
-        targetX = clampCoord(targetX);
-        targetY = clampCoord(targetY);
+        targetX = clampArenaX(targetX);
+        targetY = clampArenaY(targetY);
 
         const dx = targetX - bot.x;
         const dy = targetY - bot.y;
         const dist = Math.hypot(dx, dy);
         if (dist > 1) {
-            const step = Math.min(dist, 14);
-            bot.x = clampCoord(bot.x + (dx / dist) * step);
-            bot.y = clampCoord(bot.y + (dy / dist) * step);
+            const step = Math.min(dist, 28);
+            bot.x = clampArenaX(bot.x + (dx / dist) * step);
+            bot.y = clampArenaY(bot.y + (dy / dist) * step);
         }
     }
 }, 1000 / TICK_RATE);
@@ -285,5 +532,5 @@ setInterval(() => {
 }, 250);
 
 server.listen(PORT, () => {
-    console.log(`ZeroTheLegend Render Bot Server attivo su porta ${PORT}`);
+    logServer(`ZeroTheLegend Render Bot Server attivo su porta ${PORT}`);
 });

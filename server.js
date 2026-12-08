@@ -1,10 +1,12 @@
 const http = require('http');
+const dns = require('dns');
 const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const TICK_RATE = 20;
 const SPAWN_INTERVAL_MS = 250;
 const SPAWN_BATCH_SIZE = 1;
+const DNS_PAUSE_MS = 15000;
 
 const botController = {
     started: false,
@@ -30,11 +32,16 @@ const botController = {
     mouseX: 0,
     mouseY: 0,
     hasCustomMouse: false,
-    lastArenaError: ''
+    lastArenaError: '',
+    arenaDnsStatus: 'idle', // idle | checking | ok | not_found
+    arenaResolvedIp: ''
 };
 
 const bots = [];
 let spawnTimer = null;
+let dnsCheckSeq = 0;
+let dnsPausedUntil = 0;
+let dnsPausedHost = '';
 
 function logServer(...args) {
     console.log('[ZTL-Server]', ...args);
@@ -60,6 +67,21 @@ function setFollowCoords(x, y) {
     botController.hasCustomMouse = true;
 }
 
+function extractArenaHost(cmd = {}) {
+    const rawUrl = typeof cmd.arenaUrl === 'string' ? cmd.arenaUrl.trim() : '';
+    const rawSip = typeof cmd.sip === 'string' ? cmd.sip.trim() : '';
+    const candidate = rawUrl || rawSip;
+    if (!candidate) return '';
+
+    try {
+        const withProto = /^wss?:\/\//i.test(candidate) ? candidate : `wss://${candidate}`;
+        const parsed = new URL(withProto);
+        return (parsed.hostname || '').trim();
+    } catch {
+        return candidate.replace(/^wss?:\/\//i, '').split('/')[0].split('?')[0].trim();
+    }
+}
+
 function normalizeArenaEndpoint(cmd = {}) {
     const rawUrl = typeof cmd.arenaUrl === 'string' ? cmd.arenaUrl.trim() : '';
     const rawSip = typeof cmd.sip === 'string' ? cmd.sip.trim() : '';
@@ -72,6 +94,11 @@ function normalizeArenaEndpoint(cmd = {}) {
         return `wss://${cleanSip}`;
     }
     return '';
+}
+
+function isHostDnsPaused(host) {
+    if (!host) return false;
+    return dnsPausedHost === host && Date.now() < dnsPausedUntil;
 }
 
 function closeArenaSocket(bot) {
@@ -90,16 +117,27 @@ function closeArenaSocket(bot) {
     } catch {}
 }
 
-function connectBotToArena(bot, endpoint) {
+function connectBotToArena(bot, endpoint, host) {
     closeArenaSocket(bot);
     bot.endpoint = endpoint;
     bot.connected = false;
-    bot.lastAction = 'connecting';
 
-    if (!endpoint) {
+    if (!endpoint || !host) {
         bot.lastAction = 'no_sip';
         return;
     }
+
+    if (isHostDnsPaused(host)) {
+        bot.lastAction = 'dns_paused';
+        return;
+    }
+
+    if (botController.arenaDnsStatus === 'not_found' && dnsPausedHost === host) {
+        bot.lastAction = 'enotfound';
+        return;
+    }
+
+    bot.lastAction = 'connecting';
 
     try {
         const arenaSocket = new WebSocket(endpoint, {
@@ -119,6 +157,7 @@ function connectBotToArena(bot, endpoint) {
             bot.connected = true;
             bot.lastAction = 'arena_open';
             botController.lastArenaError = '';
+            botController.arenaDnsStatus = 'ok';
             logServer(`Arena socket aperto per ${bot.id} -> ${endpoint}`);
             broadcastState();
         });
@@ -130,10 +169,19 @@ function connectBotToArena(bot, endpoint) {
 
         arenaSocket.on('error', (err) => {
             if (bot.arenaWs !== arenaSocket) return;
+            const msg = err && err.message ? err.message : 'Arena WS error';
             bot.connected = false;
-            bot.lastAction = 'arena_error';
-            botController.lastArenaError = err && err.message ? err.message : 'Arena WS error';
-            logServer(`Errore arena su ${bot.id} (${endpoint}):`, botController.lastArenaError);
+            bot.lastAction = /ENOTFOUND/i.test(msg) ? 'enotfound' : 'arena_error';
+            botController.lastArenaError = msg;
+
+            if (/ENOTFOUND/i.test(msg)) {
+                botController.arenaDnsStatus = 'not_found';
+                dnsPausedHost = host;
+                dnsPausedUntil = Date.now() + DNS_PAUSE_MS;
+                logServer(`Host arena non trovato (${host}): tentativi sospesi per ${DNS_PAUSE_MS / 1000}s.`);
+            } else {
+                logServer(`Errore arena su ${bot.id} (${endpoint}):`, msg);
+            }
             broadcastState();
         });
 
@@ -146,18 +194,82 @@ function connectBotToArena(bot, endpoint) {
             if (!botController.lastArenaError && botController.started) {
                 botController.lastArenaError = `Closed ${code}${reasonText ? `: ${reasonText}` : ''}`;
             }
-            if (botController.started) {
+            if (botController.started && botController.arenaDnsStatus !== 'not_found') {
                 logServer(`Arena socket chiuso per ${bot.id} (code=${code}, reason=${reasonText || 'n/a'})`);
             }
             broadcastState();
         });
     } catch (err) {
+        const msg = err && err.message ? err.message : 'Exception';
         bot.connected = false;
         bot.lastAction = 'arena_exception';
-        botController.lastArenaError = err && err.message ? err.message : 'Exception';
-        logServer(`Eccezione connessione arena su ${bot.id}:`, botController.lastArenaError);
+        botController.lastArenaError = msg;
+        logServer(`Eccezione connessione arena su ${bot.id}:`, msg);
         broadcastState();
     }
+}
+
+function runArenaDnsPreflight(host, endpoint, onDone) {
+    const seq = ++dnsCheckSeq;
+
+    if (!host || !endpoint) {
+        botController.arenaDnsStatus = 'idle';
+        botController.arenaResolvedIp = '';
+        botController.lastArenaError = 'Missing SIP / arenaUrl';
+        if (typeof onDone === 'function') onDone(false);
+        return;
+    }
+
+    if (isHostDnsPaused(host)) {
+        const secLeft = Math.max(1, Math.ceil((dnsPausedUntil - Date.now()) / 1000));
+        botController.arenaDnsStatus = 'not_found';
+        botController.lastArenaError = `getaddrinfo ENOTFOUND ${host} (retry in ${secLeft}s)`;
+        if (typeof onDone === 'function') onDone(false);
+        return;
+    }
+
+    botController.arenaDnsStatus = 'checking';
+    botController.arenaResolvedIp = '';
+    logServer(`DNS lookup per arena: ${host}`);
+
+    dns.lookup(host, (err, address) => {
+        if (seq !== dnsCheckSeq) return;
+
+        if (err) {
+            const errMsg = err.code === 'ENOTFOUND'
+                ? `getaddrinfo ENOTFOUND ${host}`
+                : (err.message || `DNS error ${err.code || ''}`).trim();
+            botController.arenaDnsStatus = 'not_found';
+            botController.arenaResolvedIp = '';
+            botController.lastArenaError = errMsg;
+            dnsPausedHost = host;
+            dnsPausedUntil = Date.now() + DNS_PAUSE_MS;
+            logServer(`DNS lookup fallito per ${host}: ${errMsg} (pausa ${DNS_PAUSE_MS / 1000}s)`);
+
+            for (const b of bots) {
+                if (!b.connected) {
+                    closeArenaSocket(b);
+                    b.lastAction = 'enotfound';
+                }
+            }
+            broadcastState();
+            if (typeof onDone === 'function') onDone(false);
+            return;
+        }
+
+        botController.arenaDnsStatus = 'ok';
+        botController.arenaResolvedIp = address || '';
+        if (dnsPausedHost === host) {
+            dnsPausedHost = '';
+            dnsPausedUntil = 0;
+        }
+        if (/ENOTFOUND/i.test(botController.lastArenaError)) {
+            botController.lastArenaError = '';
+        }
+        logServer(`DNS risolto per ${host} -> ${address}`);
+        broadcastState();
+        if (typeof onDone === 'function') onDone(true);
+    });
 }
 
 function clearSpawnTimer() {
@@ -208,15 +320,21 @@ function syncBots(forceReconnect = false) {
     }
 
     const endpoint = normalizeArenaEndpoint(botController);
-    if (!endpoint) {
+    const host = extractArenaHost(botController);
+
+    if (!endpoint || !host) {
         logServer('Avvio bot senza SIP/arenaUrl: impossibile aprire socket verso l\'arena.');
         botController.lastArenaError = 'Missing SIP / arenaUrl';
     }
 
     for (const b of bots) {
         b.name = botController.name || 'ZeroTheLegend';
-        if (endpoint && (forceReconnect || !b.arenaWs || b.endpoint !== endpoint)) {
-            connectBotToArena(b, endpoint);
+        if (endpoint && host && !isHostDnsPaused(host) && botController.arenaDnsStatus !== 'not_found') {
+            if (forceReconnect || !b.arenaWs || b.endpoint !== endpoint) {
+                connectBotToArena(b, endpoint, host);
+            }
+        } else if (host && isHostDnsPaused(host)) {
+            b.lastAction = 'enotfound';
         }
     }
 
@@ -236,12 +354,17 @@ function syncBots(forceReconnect = false) {
 
             const toAdd = Math.min(SPAWN_BATCH_SIZE, target - bots.length);
             const currentEndpoint = normalizeArenaEndpoint(botController);
+            const currentHost = extractArenaHost(botController);
+            const dnsBlocked = !currentHost || isHostDnsPaused(currentHost) || (botController.arenaDnsStatus === 'not_found' && dnsPausedHost === currentHost);
 
             for (let i = 0; i < toAdd; i++) {
                 const newBot = createBot(bots.length, botController.name);
+                if (dnsBlocked) {
+                    newBot.lastAction = currentHost ? 'enotfound' : 'no_sip';
+                }
                 bots.push(newBot);
-                if (currentEndpoint) {
-                    connectBotToArena(newBot, currentEndpoint);
+                if (!dnsBlocked && currentEndpoint && currentHost) {
+                    connectBotToArena(newBot, currentEndpoint, currentHost);
                 }
             }
 
@@ -264,6 +387,8 @@ function getPublicState() {
         region: botController.region,
         gameMode: botController.gameMode,
         client: botController.client,
+        arenaDnsStatus: botController.arenaDnsStatus,
+        arenaResolvedIp: botController.arenaResolvedIp,
         lastArenaError: botController.lastArenaError,
         ai: botController.ai,
         vshield: botController.vshield,
@@ -314,18 +439,36 @@ function applyStartConfig(cmd, forceReconnect = false) {
         }
     }
 
+    const endpoint = normalizeArenaEndpoint(botController);
+    const host = extractArenaHost(botController);
+    if (forceReconnect && host && dnsPausedHost === host) {
+        dnsPausedHost = '';
+        dnsPausedUntil = 0;
+    }
+
     botController.started = true;
     botController.lastArenaError = '';
     logServer('Comando start/respawn:', {
         name: botController.name,
         amount: botController.targetAmount,
         sip: botController.sip || '(nessun sip)',
+        host: host || '(nessun host)',
         region: botController.region || '(nessuna)',
         gameMode: botController.gameMode || '(nessuna)',
         client: botController.client
     });
+
     syncBots(forceReconnect);
     broadcastState();
+
+    runArenaDnsPreflight(host, endpoint, (resolved) => {
+        if (!botController.started || !resolved) return;
+        for (const b of bots) {
+            if (!b.connected && (!b.arenaWs || b.endpoint !== endpoint)) {
+                connectBotToArena(b, endpoint, host);
+            }
+        }
+    });
 }
 
 function sendJson(res, status, payload) {

@@ -14,18 +14,40 @@ const botController = {
     vshield: false,
     mouseX: MAP_SIZE / 2,
     mouseY: MAP_SIZE / 2,
+    hasCustomMouse: false,
+    lastMouseUpdate: 0,
     playerAlive: false,
     playerName: ''
 };
 
 const bots = [];
 
+function clampCoord(val, fallback = MAP_SIZE / 2) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(MAP_SIZE, Math.round(n)));
+}
+
+function updateFollowTarget(x, y) {
+    botController.mouseX = clampCoord(x, botController.mouseX);
+    botController.mouseY = clampCoord(y, botController.mouseY);
+    botController.hasCustomMouse = true;
+    botController.lastMouseUpdate = Date.now();
+}
+
 function createBotEntity(index, name) {
+    const startX = botController.hasCustomMouse
+        ? clampCoord(botController.mouseX + (Math.random() - 0.5) * 240)
+        : Math.random() * MAP_SIZE;
+    const startY = botController.hasCustomMouse
+        ? clampCoord(botController.mouseY + (Math.random() - 0.5) * 240)
+        : Math.random() * MAP_SIZE;
+
     return {
         id: `bot_${Date.now()}_${index}_${Math.random().toString(36).slice(2, 6)}`,
         name: name || 'ZeroLegend',
-        x: Math.random() * MAP_SIZE,
-        y: Math.random() * MAP_SIZE,
+        x: startX,
+        y: startY,
         mass: 50,
         vx: 0,
         vy: 0
@@ -53,7 +75,6 @@ function getStatusPayload() {
     return {
         ok: true,
         server: 'ZeroTheLegend WebServer',
-        note: 'Controllo bot attivo sul server; non connesso ai server ufficiali di agar.io o delt.io',
         started: botController.started,
         activeBots: bots.length,
         targetAmount: botController.targetAmount,
@@ -135,6 +156,9 @@ const server = http.createServer(async (req, res) => {
         if (typeof body.site === 'string' && body.site.trim()) {
             botController.targetSite = body.site.trim();
         }
+        if (body.mouse && Number.isFinite(body.mouse.x) && Number.isFinite(body.mouse.y)) {
+            updateFollowTarget(body.mouse.x, body.mouse.y);
+        }
         botController.started = true;
         syncBots();
         broadcastState();
@@ -163,8 +187,9 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && urlPath === '/bots/mouse') {
         const body = await readJsonBody(req);
-        if (Number.isFinite(body.x)) botController.mouseX = Math.round(body.x);
-        if (Number.isFinite(body.y)) botController.mouseY = Math.round(body.y);
+        if (Number.isFinite(body.x) && Number.isFinite(body.y)) {
+            updateFollowTarget(body.x, body.y);
+        }
         sendJson(res, 200, getStatusPayload());
         return;
     }
@@ -198,6 +223,9 @@ wss.on('connection', (ws) => {
                     botController.targetAmount = Math.max(1, Math.min(200, parseInt(cmd.amount, 10) || 25));
                 }
                 if (typeof cmd.site === 'string' && cmd.site.trim()) botController.targetSite = cmd.site.trim();
+                if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) {
+                    updateFollowTarget(cmd.x, cmd.y);
+                }
                 botController.started = true;
                 syncBots();
                 broadcastState();
@@ -212,8 +240,9 @@ wss.on('connection', (ws) => {
                 if (typeof cmd.vshield === 'boolean') botController.vshield = cmd.vshield;
                 broadcastState();
             } else if (cmd.action === 'mouse') {
-                if (Number.isFinite(cmd.x)) botController.mouseX = Math.round(cmd.x);
-                if (Number.isFinite(cmd.y)) botController.mouseY = Math.round(cmd.y);
+                if (Number.isFinite(cmd.x) && Number.isFinite(cmd.y)) {
+                    updateFollowTarget(cmd.x, cmd.y);
+                }
             }
         } catch {}
     });
@@ -224,8 +253,12 @@ setInterval(() => {
 
     for (let i = 0; i < bots.length; i++) {
         const bot = bots[i];
-        let targetX = botController.mouseX;
-        let targetY = botController.mouseY;
+        // Piccola dispersione a ventaglio attorno al punto target per evitare che si ammassino su un unico pixel
+        const spreadAngle = ((i - (bots.length - 1) / 2) * 0.16);
+        const spreadDist = 28 + (i % 5) * 14;
+
+        let targetX = botController.mouseX + Math.cos(spreadAngle) * spreadDist;
+        let targetY = botController.mouseY + Math.sin(spreadAngle) * spreadDist;
 
         if (botController.vshield) {
             const angle = Date.now() * 0.002 + (i * Math.PI * 2) / Math.max(1, bots.length);
@@ -238,13 +271,17 @@ setInterval(() => {
             targetY = ((Math.sin(angle * 0.8) + 1) * 0.5) * MAP_SIZE;
         }
 
+        targetX = clampCoord(targetX);
+        targetY = clampCoord(targetY);
+
         const dx = targetX - bot.x;
         const dy = targetY - bot.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        const speed = 8;
-
-        bot.x = Math.max(0, Math.min(MAP_SIZE, bot.x + (dx / dist) * Math.min(dist, speed)));
-        bot.y = Math.max(0, Math.min(MAP_SIZE, bot.y + (dy / dist) * Math.min(dist, speed)));
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1) {
+            const speed = Math.min(dist, 12);
+            bot.x = clampCoord(bot.x + (dx / dist) * speed);
+            bot.y = clampCoord(bot.y + (dy / dist) * speed);
+        }
     }
 }, 1000 / TICK_RATE);
 

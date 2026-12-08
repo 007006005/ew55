@@ -143,6 +143,9 @@ function connectBotToArena(bot, endpoint) {
             bot.connected = false;
             bot.arenaWs = null;
             bot.lastAction = `closed_${code}`;
+            if (!botController.lastArenaError && botController.started) {
+                botController.lastArenaError = `Closed ${code}${reasonText ? `: ${reasonText}` : ''}`;
+            }
             if (botController.started) {
                 logServer(`Arena socket chiuso per ${bot.id} (code=${code}, reason=${reasonText || 'n/a'})`);
             }
@@ -153,6 +156,7 @@ function connectBotToArena(bot, endpoint) {
         bot.lastAction = 'arena_exception';
         botController.lastArenaError = err && err.message ? err.message : 'Exception';
         logServer(`Eccezione connessione arena su ${bot.id}:`, botController.lastArenaError);
+        broadcastState();
     }
 }
 
@@ -198,7 +202,6 @@ function syncBots(forceReconnect = false) {
 
     const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 25));
 
-    // Se la quantita desiderata e inferiore a quella attuale, riduci subito
     while (bots.length > desired) {
         const removed = bots.pop();
         closeArenaSocket(removed);
@@ -210,7 +213,6 @@ function syncBots(forceReconnect = false) {
         botController.lastArenaError = 'Missing SIP / arenaUrl';
     }
 
-    // Aggiorna nome e, se richiesto, riconnette i bot gia esistenti
     for (const b of bots) {
         b.name = botController.name || 'ZeroTheLegend';
         if (endpoint && (forceReconnect || !b.arenaWs || b.endpoint !== endpoint)) {
@@ -218,7 +220,6 @@ function syncBots(forceReconnect = false) {
         }
     }
 
-    // Se mancano ancora bot, li fa nascere progressivamente a blocchi
     if (bots.length < desired) {
         spawnTimer = setInterval(() => {
             if (!botController.started) {
@@ -305,7 +306,6 @@ function applyStartConfig(cmd, forceReconnect = false) {
         setFollowCoords(Number(cmd.x), Number(cmd.y));
     }
 
-    // Se e un nuovo start (non respawn forzato), svuota eventuali bot residui e parte da 0
     if (!forceReconnect) {
         clearSpawnTimer();
         while (bots.length > 0) {

@@ -6,7 +6,10 @@ const MAP_SIZE = 6000;
 const TICK_RATE = 20;
 
 const server = http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Access-Control-Allow-Origin': '*'
+    });
     res.end('Agar Legend Server (Protocollo 23) attivo e pronto per connessioni WebSocket.');
 });
 
@@ -29,7 +32,10 @@ const TEAM_COLORS = [
     { r: 52, g: 152, b: 219 }   // 2: Blu
 ];
 
-const BOT_NAMES = ['Alpha', 'Viper', 'Shadow', 'Titan', 'Nova', 'Ghost', 'Rex', 'Blaze', 'Apex', 'Zeus', 'Atlas', 'Kira'];
+const BOT_NAMES = [
+    'Alpha', 'Viper', 'Shadow', 'Titan', 'Nova', 'Ghost',
+    'Rex', 'Blaze', 'Apex', 'Zeus', 'Atlas', 'Kira'
+];
 
 function randColor() {
     return {
@@ -177,7 +183,9 @@ function createCell(owner, x, y, mass) {
         const view = new DataView(buf);
         view.setUint8(0, 32);
         view.setUint32(1, id, true);
-        owner.ws.send(buf);
+        try {
+            owner.ws.send(buf);
+        } catch {}
     }
     return cell;
 }
@@ -192,7 +200,12 @@ function splitEntity(owner) {
             cell.mergeTimer = mergeTicks;
 
             const angle = Math.atan2(owner.mouseY - cell.y, owner.mouseX - cell.x);
-            const sc = createCell(owner, cell.x + Math.cos(angle) * cell.radius, cell.y + Math.sin(angle) * cell.radius, half);
+            const sc = createCell(
+                owner,
+                cell.x + Math.cos(angle) * cell.radius,
+                cell.y + Math.sin(angle) * cell.radius,
+                half
+            );
             sc.vx = Math.cos(angle) * 42;
             sc.vy = Math.sin(angle) * 42;
             sc.mergeTimer = mergeTicks;
@@ -218,6 +231,27 @@ function ejectEntityMass(owner) {
     }
 }
 
+function toDataView(rawData) {
+    if (rawData instanceof ArrayBuffer) {
+        return new DataView(rawData);
+    }
+    if (Array.isArray(rawData)) {
+        const total = rawData.reduce((acc, part) => acc + part.byteLength, 0);
+        const merged = new Uint8Array(total);
+        let pos = 0;
+        for (const part of rawData) {
+            const view = new Uint8Array(part.buffer || part, part.byteOffset || 0, part.byteLength);
+            merged.set(view, pos);
+            pos += view.byteLength;
+        }
+        return new DataView(merged.buffer);
+    }
+    if (ArrayBuffer.isView(rawData)) {
+        return new DataView(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+    }
+    return new DataView(new ArrayBuffer(0));
+}
+
 wss.on('connection', (ws) => {
     ws.binaryType = 'arraybuffer';
     let packets = 0;
@@ -237,9 +271,12 @@ wss.on('connection', (ws) => {
 
     ws.on('message', (data) => {
         packets++;
-        if (packets > 65) { ws.close(1008, 'Rate limit'); return; }
+        if (packets > 65) {
+            ws.close(1008, 'Rate limit');
+            return;
+        }
 
-        const view = new DataView(data);
+        const view = toDataView(data);
         if (view.byteLength === 0) return;
         const op = view.getUint8(0);
 
@@ -251,7 +288,9 @@ wss.on('connection', (ws) => {
             v.setFloat64(9, 0, true);
             v.setFloat64(17, MAP_SIZE, true);
             v.setFloat64(25, MAP_SIZE, true);
-            ws.send(buf);
+            try {
+                ws.send(buf);
+            } catch {}
         } else if (op === 2 && view.byteLength >= 2) {
             const newMode = view.getUint8(1);
             if ([0, 1, 2].includes(newMode) && newMode !== currentMode) {
@@ -268,7 +307,7 @@ wss.on('connection', (ws) => {
             }
         } else if (op === 0) {
             let raw = '';
-            for (let i = 1; i < view.byteLength; i += 2) {
+            for (let i = 1; i + 1 < view.byteLength; i += 2) {
                 const c = view.getUint16(i, true);
                 if (c === 0) break;
                 raw += String.fromCharCode(c);
@@ -282,7 +321,7 @@ wss.on('connection', (ws) => {
                 client.name = raw.trim() || 'Ospite';
             }
             spawnEntity(client);
-        } else if (op === 16 && view.byteLength >= 13) {
+        } else if (op === 16 && view.byteLength >= 9) {
             client.mouseX = view.getInt32(1, true);
             client.mouseY = view.getInt32(5, true);
         } else if (op === 17) {
@@ -294,7 +333,8 @@ wss.on('connection', (ws) => {
 
     ws.on('close', () => {
         clearInterval(rateTimer);
-        client.cells.forEach(c => nodes.delete(c.id));
+        for (const c of client.cells) nodes.delete(c.id);
+        client.cells = [];
         clients.delete(ws);
     });
 });
@@ -317,9 +357,15 @@ setInterval(() => {
             const f = foods[Math.floor(Math.random() * foods.length)];
             if (!f) continue;
             const d = Math.hypot(f.x - main.x, f.y - main.y);
-            if (d < minDist) { minDist = d; target = f; }
+            if (d < minDist) {
+                minDist = d;
+                target = f;
+            }
         }
-        if (target) { bot.mouseX = target.x; bot.mouseY = target.y; }
+        if (target) {
+            bot.mouseX = target.x;
+            bot.mouseY = target.y;
+        }
     }
 
     for (const f of foods) {
@@ -518,17 +564,24 @@ setInterval(() => {
     let offset = 0;
 
     view.setUint8(offset++, 16);
-    view.setUint16(offset, eatenIds.length, true); offset += 2;
+    view.setUint16(offset, eatenIds.length, true);
+    offset += 2;
     for (const r of eatenIds) {
-        view.setUint32(offset, r.eater, true); offset += 4;
-        view.setUint32(offset, r.eaten, true); offset += 4;
+        view.setUint32(offset, r.eater, true);
+        offset += 4;
+        view.setUint32(offset, r.eaten, true);
+        offset += 4;
     }
 
     for (const n of nodes.values()) {
-        view.setUint32(offset, n.id, true); offset += 4;
-        view.setInt32(offset, Math.round(n.x), true); offset += 4;
-        view.setInt32(offset, Math.round(n.y), true); offset += 4;
-        view.setUint16(offset, Math.round(n.radius), true); offset += 2;
+        view.setUint32(offset, n.id, true);
+        offset += 4;
+        view.setInt32(offset, Math.round(n.x), true);
+        offset += 4;
+        view.setInt32(offset, Math.round(n.y), true);
+        offset += 4;
+        view.setUint16(offset, Math.round(n.radius), true);
+        offset += 2;
         view.setUint8(offset++, n.type);
         view.setUint8(offset++, n.color.r);
         view.setUint8(offset++, n.color.g);
@@ -542,13 +595,17 @@ setInterval(() => {
         }
         if (n.name) {
             for (let i = 0; i < n.name.length; i++) {
-                view.setUint16(offset, n.name.charCodeAt(i), true); offset += 2;
+                view.setUint16(offset, n.name.charCodeAt(i), true);
+                offset += 2;
             }
         }
-        view.setUint16(offset, 0, true); offset += 2;
+        view.setUint16(offset, 0, true);
+        offset += 2;
     }
-    view.setUint32(offset, 0, true); offset += 4;
-    view.setUint32(offset, 0, true); offset += 4;
+    view.setUint32(offset, 0, true);
+    offset += 4;
+    view.setUint32(offset, 0, true);
+    offset += 4;
 
     let lbBuf;
     if (currentMode === 1) {
@@ -577,20 +634,26 @@ setInterval(() => {
         const lv = new DataView(lbBuf);
         let lo = 0;
         lv.setUint8(lo++, 49);
-        lv.setUint32(lo, ranking.length, true); lo += 4;
+        lv.setUint32(lo, ranking.length, true);
+        lo += 4;
         for (const r of ranking) {
-            lv.setUint32(lo, 0, true); lo += 4;
+            lv.setUint32(lo, 0, true);
+            lo += 4;
             for (let i = 0; i < r.name.length; i++) {
-                lv.setUint16(lo, r.name.charCodeAt(i), true); lo += 2;
+                lv.setUint16(lo, r.name.charCodeAt(i), true);
+                lo += 2;
             }
-            lv.setUint16(lo, 0, true); lo += 2;
+            lv.setUint16(lo, 0, true);
+            lo += 2;
         }
     }
 
     for (const client of clients.values()) {
         if (client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(buf);
-            client.ws.send(lbBuf);
+            try {
+                client.ws.send(buf);
+                client.ws.send(lbBuf);
+            } catch {}
         }
     }
 }, 1000 / TICK_RATE);

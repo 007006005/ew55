@@ -10,7 +10,7 @@ const server = http.createServer((req, res) => {
         'Content-Type': 'text/plain; charset=utf-8',
         'Access-Control-Allow-Origin': '*'
     });
-    res.end('Agar Legend Server (Protocollo 23) attivo e pronto per connessioni WebSocket.');
+    res.end('Agar Legend Server (Protocollo 23 + Bot Controller) attivo e pronto.');
 });
 
 const wss = new WebSocket.Server({ server });
@@ -25,6 +25,21 @@ const foods = [];
 const viruses = [];
 const motherCells = [];
 const bots = [];
+
+// Stato globale dei bot controllati dal client / overlay
+const botController = {
+    started: false,
+    name: 'ZeroLegend',
+    targetAmount: 10,
+    serverUrl: '',
+    ai: false,
+    vshield: false,
+    mouseX: MAP_SIZE / 2,
+    mouseY: MAP_SIZE / 2,
+    quadrant: null,
+    playerAlive: false,
+    playerName: ''
+};
 
 const TEAM_COLORS = [
     { r: 231, g: 76, b: 60 },   // 0: Rosso
@@ -124,11 +139,11 @@ function initWorld() {
     }
 }
 
-function createBot() {
+function createBot(customName) {
     const team = Math.floor(Math.random() * 3);
     const bot = {
         isBot: true,
-        name: BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)],
+        name: customName || BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)],
         skin: '',
         team,
         cells: [],
@@ -137,6 +152,61 @@ function createBot() {
     };
     bots.push(bot);
     spawnEntity(bot);
+    return bot;
+}
+
+function clearControlledBots() {
+    for (const b of bots) {
+        for (const c of b.cells) nodes.delete(c.id);
+        b.cells = [];
+    }
+    bots.length = 0;
+}
+
+function syncBotsCount() {
+    if (!botController.started) {
+        clearControlledBots();
+        return;
+    }
+    const desired = Math.max(1, Math.min(200, Number(botController.targetAmount) || 10));
+    while (bots.length > desired) {
+        const removed = bots.pop();
+        if (removed) {
+            for (const c of removed.cells) nodes.delete(c.id);
+            removed.cells = [];
+        }
+    }
+    while (bots.length < desired) {
+        createBot(botController.name || 'ZeroLegend');
+    }
+    for (const b of bots) {
+        b.name = botController.name || 'ZeroLegend';
+        for (const c of b.cells) c.name = b.name;
+    }
+}
+
+function sendBotStatePacket(ws, opcode, text = '') {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (opcode === 1) {
+        const buf = new ArrayBuffer(1);
+        new DataView(buf).setUint8(0, 1);
+        try { ws.send(buf); } catch {}
+        return;
+    }
+    const encoded = new TextEncoder().encode(text);
+    const buf = new ArrayBuffer(1 + encoded.length + 1);
+    const view = new DataView(buf);
+    view.setUint8(0, 0);
+    for (let i = 0; i < encoded.length; i++) view.setUint8(1 + i, encoded[i]);
+    view.setUint8(1 + encoded.length, 0);
+    try { ws.send(buf); } catch {}
+}
+
+function broadcastBotState() {
+    const label = botController.started ? `${bots.length}/${botController.targetAmount}` : 'Stopped';
+    for (const client of clients.values()) {
+        sendBotStatePacket(client.ws, botController.started ? 0 : 1, label);
+    }
 }
 
 function spawnEntity(owner) {
@@ -252,6 +322,100 @@ function toDataView(rawData) {
     return new DataView(new ArrayBuffer(0));
 }
 
+function readUtf8CString(view, startOffset = 1) {
+    const bytes = [];
+    for (let i = startOffset; i < view.byteLength; i++) {
+        const b = view.getUint8(i);
+        if (b === 0) break;
+        bytes.push(b);
+    }
+    return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+}
+
+function handleBotCommand(ws, view, op) {
+    if (op === 0) {
+        // Start bots: [0][serverUrl\0][botName\0][amount:uint16]
+        const bytes = [];
+        let idx = 1;
+        while (idx < view.byteLength && view.getUint8(idx) !== 0) {
+            bytes.push(view.getUint8(idx++));
+        }
+        idx++; // skip null terminator
+
+        const nameBytes = [];
+        while (idx < view.byteLength && view.getUint8(idx) !== 0) {
+            nameBytes.push(view.getUint8(idx++));
+        }
+        idx++; // skip null terminator
+
+        const amount = idx + 1 < view.byteLength ? view.getUint16(idx, true) : 10;
+        botController.serverUrl = new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+        botController.name = new TextDecoder('utf-8').decode(new Uint8Array(nameBytes)) || 'ZeroLegend';
+        botController.targetAmount = Math.max(1, Math.min(200, amount || 10));
+        botController.started = true;
+        syncBotsCount();
+        broadcastBotState();
+        return true;
+    }
+
+    if (op === 1) {
+        // Stop bots
+        botController.started = false;
+        botController.ai = false;
+        botController.vshield = false;
+        clearControlledBots();
+        sendBotStatePacket(ws, 1);
+        return true;
+    }
+
+    if (op === 2 && view.byteLength >= 3) {
+        // Mode bots: [2][modeType: 1=AI, 2=vShield][enabled: 0|1]
+        const modeType = view.getUint8(1);
+        const flag = view.getUint8(2) !== 0;
+        if (modeType === 1) botController.ai = flag;
+        if (modeType === 2) botController.vshield = flag;
+        return true;
+    }
+
+    if (op === 3) {
+        // Eject bots
+        for (const b of bots) ejectEntityMass(b);
+        return true;
+    }
+
+    if (op === 4) {
+        // Split bots
+        for (const b of bots) splitEntity(b);
+        return true;
+    }
+
+    if (op === 5 && view.byteLength >= 9) {
+        // Mouse coords: [5][x:int32][y:int32]
+        botController.mouseX = view.getInt32(1, true);
+        botController.mouseY = view.getInt32(5, true);
+        for (const b of bots) {
+            b.mouseX = botController.mouseX;
+            b.mouseY = botController.mouseY;
+        }
+        return true;
+    }
+
+    if (op === 6 && view.byteLength >= 2) {
+        // Player state: [6][isAlive:uint8][name\0]
+        botController.playerAlive = view.getUint8(1) !== 0;
+        botController.playerName = readUtf8CString(view, 2);
+        return true;
+    }
+
+    if (op === 7 && view.byteLength >= 2) {
+        // Quadrant: [7][q:uint8]
+        botController.quadrant = view.getUint8(1);
+        return true;
+    }
+
+    return false;
+}
+
 wss.on('connection', (ws) => {
     ws.binaryType = 'arraybuffer';
     let packets = 0;
@@ -269,9 +433,13 @@ wss.on('connection', (ws) => {
     };
     clients.set(ws, client);
 
+    if (botController.started) {
+        sendBotStatePacket(ws, 0, `${bots.length}/${botController.targetAmount}`);
+    }
+
     ws.on('message', (data) => {
         packets++;
-        if (packets > 65) {
+        if (packets > 120) {
             ws.close(1008, 'Rate limit');
             return;
         }
@@ -291,14 +459,17 @@ wss.on('connection', (ws) => {
             try {
                 ws.send(buf);
             } catch {}
-        } else if (op === 2 && view.byteLength >= 2) {
-            const newMode = view.getUint8(1);
-            if ([0, 1, 2].includes(newMode) && newMode !== currentMode) {
-                currentMode = newMode;
-                initWorld();
+        } else if (op === 2 && view.byteLength >= 2 && view.byteLength <= 3) {
+            if (view.byteLength === 3) {
+                handleBotCommand(ws, view, op);
+            } else {
+                const newMode = view.getUint8(1);
+                if ([0, 1, 2].includes(newMode) && newMode !== currentMode) {
+                    currentMode = newMode;
+                    initWorld();
+                }
             }
-        } else if (op === 3 && view.byteLength >= 2) {
-            // Scelta manuale colore squadra (0 = Rosso, 1 = Verde, 2 = Blu, 255 = Casuale)
+        } else if (op === 3 && view.byteLength === 2) {
             const chosenTeam = view.getUint8(1);
             if (chosenTeam === 0 || chosenTeam === 1 || chosenTeam === 2) {
                 client.team = chosenTeam;
@@ -306,6 +477,19 @@ wss.on('connection', (ws) => {
                 client.team = Math.floor(Math.random() * 3);
             }
         } else if (op === 0) {
+            // Se contiene ASCII semplice con nome bot e uint16 finale, gestisce startBots; altrimenti spawn giocatore UTF-16
+            let hasNullAscii = false;
+            for (let i = 1; i < Math.min(view.byteLength, 128); i++) {
+                if (view.getUint8(i) === 0) {
+                    hasNullAscii = true;
+                    break;
+                }
+            }
+            if (hasNullAscii && view.byteLength >= 4 && view.getUint8(view.byteLength - 3) === 0) {
+                handleBotCommand(ws, view, op);
+                return;
+            }
+
             let raw = '';
             for (let i = 1; i + 1 < view.byteLength; i += 2) {
                 const c = view.getUint16(i, true);
@@ -328,6 +512,8 @@ wss.on('connection', (ws) => {
             splitEntity(client);
         } else if (op === 21) {
             ejectEntityMass(client);
+        } else if ([1, 4, 5, 6, 7].includes(op)) {
+            handleBotCommand(ws, view, op);
         }
     });
 
@@ -340,9 +526,11 @@ wss.on('connection', (ws) => {
 });
 
 initWorld();
-for (let i = 0; i < 12; i++) createBot();
+for (let i = 0; i < 8; i++) createBot();
 
 setInterval(() => {
+    if (botController.started) syncBotsCount();
+
     const eatenIds = [];
     const allOwners = [...clients.values(), ...bots];
     const allCells = [];
@@ -351,20 +539,26 @@ setInterval(() => {
         if (bot.cells.length === 0) spawnEntity(bot);
         const main = bot.cells[0];
         if (!main) continue;
-        let target = foods[0];
-        let minDist = Infinity;
-        for (let i = 0; i < 40; i++) {
-            const f = foods[Math.floor(Math.random() * foods.length)];
-            if (!f) continue;
-            const d = Math.hypot(f.x - main.x, f.y - main.y);
-            if (d < minDist) {
-                minDist = d;
-                target = f;
+
+        if (botController.ai) {
+            let target = foods[0];
+            let minDist = Infinity;
+            for (let i = 0; i < 50; i++) {
+                const f = foods[Math.floor(Math.random() * foods.length)];
+                if (!f) continue;
+                const d = Math.hypot(f.x - main.x, f.y - main.y);
+                if (d < minDist) {
+                    minDist = d;
+                    target = f;
+                }
             }
-        }
-        if (target) {
-            bot.mouseX = target.x;
-            bot.mouseY = target.y;
+            if (target) {
+                bot.mouseX = target.x;
+                bot.mouseY = target.y;
+            }
+        } else {
+            bot.mouseX = botController.mouseX;
+            bot.mouseY = botController.mouseY;
         }
     }
 
@@ -659,5 +853,5 @@ setInterval(() => {
 }, 1000 / TICK_RATE);
 
 server.listen(PORT, () => {
-    console.log(`Server Agar Legend (P23 - Render/Cloud) attivo su porta ${PORT}`);
+    console.log(`Server Agar Legend (P23 + Bot Controller) attivo su porta ${PORT}`);
 });
